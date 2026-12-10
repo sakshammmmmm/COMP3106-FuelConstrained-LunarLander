@@ -1,216 +1,152 @@
+import csv
 import os
 import gymnasium as gym
-import numpy as np
-import pandas as pd
 import matplotlib.pyplot as plt
-from env_wrapper import FuelConstrainedLunarLander
+import numpy as np
+
 from dqn_agent import DQNAgent
+from env_wrapper import FuelConstrainedLunarLander
 
 
 def evaluate_policy(
-    agent_type: str,
-    model_path: str | None,
-    max_fuel: float,
-    fuel_blind: bool,
-    num_episodes: int = 100,
-    base_seed: int = 10_000,
+    agent,
+    max_fuel,
+    fuel_aware,
+    cutoff_mode="hard",
+    fuel_penalty_scale=1.0,
+    num_episodes=100,
+    start_seed=10000,
 ):
     base_env = gym.make("LunarLander-v3")
-    env = FuelConstrainedLunarLander(base_env, max_fuel=max_fuel, fuel_blind=fuel_blind)
-
-    state_dim = env.observation_space.shape[0]
-    action_dim = env.action_space.n
-
-    agent = None
-    if agent_type != "random":
-        agent = DQNAgent(state_dim=state_dim, action_dim=action_dim)
-        agent.load(model_path)
+    env = FuelConstrainedLunarLander(
+        base_env,
+        max_fuel=max_fuel,
+        fuel_aware=fuel_aware,
+        cutoff_mode=cutoff_mode,
+        fuel_penalty_scale=fuel_penalty_scale,
+    )
 
     rewards = []
     safe_landings = 0
-    out_of_fuel_crashes = 0
-    remaining_fuel_pcts = []
-    sample_trajectory = None
+    remaining_fuels = []
+    oof_crashes = 0
 
-    for ep in range(num_episodes):
-        state, info = env.reset(seed=base_seed + ep)
+    for i in range(num_episodes):
+        state, info = env.reset(seed=start_seed + i)
         ep_reward = 0.0
-        done = False
-        traj = {"x": [], "y": [], "thrust": [], "fuel": []}
-
-        while not done:
-            if agent_type == "random":
+        while True:
+            if agent is None:
                 action = env.action_space.sample()
             else:
-                action = agent.select_action(state, eval_mode=True)
-
-            next_state, reward, terminated, truncated, info = env.step(action)
-            done = terminated or truncated
-
-            if ep == 0:  # Save first test episode trajectory for qualitative plotting
-                traj["x"].append(next_state[0])
-                traj["y"].append(next_state[1])
-                traj["thrust"].append(info["effective_action"])
-                traj["fuel"].append(info["fuel_pct"])
-
-            state = next_state
+                action = agent.select_action(state, epsilon=0.0)
+            state, reward, terminated, truncated, info = env.step(action)
             ep_reward += reward
-
-        # Safe landing criterion in LunarLander-v3: episode reward >= 200 and both legs touching
-        both_legs_touching = bool(state[6] == 1.0 and state[7] == 1.0)
-        is_safe = (ep_reward >= 200.0) or (both_legs_touching and ep_reward > 100.0)
-
-        if is_safe:
-            safe_landings += 1
-        elif info["fuel_depleted"]:
-            out_of_fuel_crashes += 1
-
-        rewards.append(ep_reward)
-        remaining_fuel_pcts.append(info["fuel_pct"])
-
-        if ep == 0:
-            sample_trajectory = traj
+            if terminated or truncated:
+                rewards.append(ep_reward)
+                if ep_reward >= 200.0:
+                    safe_landings += 1
+                remaining_fuels.append(info["fuel_ratio"] * 100.0)
+                if info["out_of_fuel"] and ep_reward < 200.0:
+                    oof_crashes += 1
+                break
 
     env.close()
-
     return {
-        "mean_reward": float(np.mean(rewards)),
-        "std_reward": float(np.std(rewards)),
-        "safe_landing_rate": (safe_landings / num_episodes) * 100.0,
-        "mean_remaining_fuel_pct": float(np.mean(remaining_fuel_pcts)),
-        "oof_crash_rate": (out_of_fuel_crashes / num_episodes) * 100.0,
-        "sample_trajectory": sample_trajectory,
+        "mean_reward": round(float(np.mean(rewards)), 2),
+        "std_reward": round(float(np.std(rewards)), 2),
+        "safe_pct": round(100.0 * safe_landings / num_episodes, 1),
+        "fuel_pct": round(float(np.mean(remaining_fuels)), 1),
+        "oof_pct": round(100.0 * oof_crashes / num_episodes, 1),
     }
-
-
-def generate_plots(summary_df: pd.DataFrame, trajectories: dict):
-    # 1. Learning Curves
-    if os.path.exists("results/training_logs.csv"):
-        logs = pd.read_csv("results/training_logs.csv")
-        plt.figure(figsize=(9, 5))
-        labels = {
-            "dqn_unconstrained": "Unconstrained DQN (F_max = inf)",
-            "dqn_fuel_250": "Fuel-Aware DQN (F_max = 250)",
-            "dqn_fuel_150": "Fuel-Aware DQN (F_max = 150)",
-            "dqn_fuel_100": "Fuel-Aware DQN (F_max = 100)",
-        }
-        for cfg, label in labels.items():
-            sub = logs[logs["config"] == cfg]
-            if not sub.empty:
-                plt.plot(sub["episode"], sub["moving_avg_50"], label=label, linewidth=2)
-
-        plt.axhline(200, color="black", linestyle="--", linewidth=1, label="Solved Threshold (200)")
-        plt.title("Training Convergence Across Propellant Capacities (50-Episode Moving Average)")
-        plt.xlabel("Training Episode")
-        plt.ylabel("Mean Cumulative Reward")
-        plt.legend()
-        plt.grid(alpha=0.3)
-        plt.tight_layout()
-        plt.savefig("results/learning_curves.png", dpi=300)
-        plt.close()
-
-    # 2. Fuel-Blind vs Fuel-Aware Success Trade-Off
-    plt.figure(figsize=(8, 5))
-    fuel_caps = ["100", "150", "250"]
-    blind_rates = [
-        summary_df[(summary_df["Agent"] == "Fuel-Blind DQN") & (summary_df["Fuel Cap"] == c)]["Safe Landing (%)"].values[0]
-        for c in fuel_caps
-    ]
-    aware_rates = [
-        summary_df[(summary_df["Agent"] == "Fuel-Aware DQN") & (summary_df["Fuel Cap"] == c)]["Safe Landing (%)"].values[0]
-        for c in fuel_caps
-    ]
-
-    x = np.arange(len(fuel_caps))
-    width = 0.35
-    plt.bar(x - width / 2, blind_rates, width, label="Fuel-Blind DQN (Trained on Infinite Fuel)", color="#d9534f")
-    plt.bar(x + width / 2, aware_rates, width, label="Fuel-Aware DQN (Proposed)", color="#2b7bba")
-
-    plt.xticks(x, [f"F_max = {c}" for c in fuel_caps])
-    plt.ylabel("Safe Landing Success Rate (%)")
-    plt.title("Safe Landing Rate Under Hard Fuel Constraints (100 Test Episodes)")
-    plt.ylim(0, 105)
-    plt.legend()
-    plt.grid(axis="y", alpha=0.3)
-    plt.tight_layout()
-    plt.savefig("results/fuel_tradeoff.png", dpi=300)
-    plt.close()
-
-    # 3. Qualitative Trajectory & Fuel Depletion Comparison (at F_max = 150)
-    if "blind_150" in trajectories and "aware_150" in trajectories:
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.5))
-
-        for key, label, color in [
-            ("blind_150", "Fuel-Blind DQN", "#d9534f"),
-            ("aware_150", "Fuel-Aware DQN", "#2b7bba"),
-        ]:
-            t = trajectories[key]
-            ax1.plot(t["x"], t["y"], label=label, color=color, linewidth=2)
-            ax2.plot(range(len(t["fuel"])), t["fuel"], label=label, color=color, linewidth=2)
-
-        ax1.scatter([0], [0], color="green", marker="^", s=100, zorder=5, label="Landing Pad (0,0)")
-        ax1.set_title("Descent Trajectory (x, y) at F_max = 150")
-        ax1.set_xlabel("Horizontal Position (x)")
-        ax1.set_ylabel("Altitude (y)")
-        ax1.legend()
-        ax1.grid(alpha=0.3)
-
-        ax2.set_title("Propellant Reserve Over Time (F_max = 150)")
-        ax2.set_xlabel("Simulation Step")
-        ax2.set_ylabel("Remaining Fuel (%)")
-        ax2.set_ylim(-5, 105)
-        ax2.legend()
-        ax2.grid(alpha=0.3)
-
-        plt.tight_layout()
-        plt.savefig("results/trajectory_comparison.png", dpi=300)
-        plt.close()
 
 
 def main():
     os.makedirs("results", exist_ok=True)
+
+    blind_agent = DQNAgent(state_dim=8, action_dim=4)
+    blind_path = (
+        "models/dqn_unconstrained_best.pth"
+        if os.path.exists("models/dqn_unconstrained_best.pth")
+        else "models/dqn_blind_best.pth"
+    )
+    blind_agent.load(blind_path)
+
+    aware_agents = {}
+    for cap in (100, 150, 250):
+        ag = DQNAgent(state_dim=9, action_dim=4)
+        p = f"models/dqn_fuel_{cap}_best.pth"
+        ag.load(p if os.path.exists(p) else "models/dqn_fuel_150_best.pth")
+        aware_agents[cap] = ag
+
     rows = []
-    trajectories = {}
+    # 1. Random baseline
+    for cap in (100, 150, 250):
+        res = evaluate_policy(None, cap, fuel_aware=False)
+        rows.append(["Random Policy", cap, "hard", 1.0, res["mean_reward"], res["std_reward"], res["safe_pct"], res["fuel_pct"], res["oof_pct"]])
 
-    test_suite = [
-        ("Random Policy", None, 100.0, False, "100"),
-        ("Random Policy", None, 150.0, False, "150"),
-        ("Random Policy", None, 250.0, False, "250"),
-        ("Fuel-Blind DQN", "models/dqn_unconstrained_best.pth", 100.0, True, "100"),
-        ("Fuel-Blind DQN", "models/dqn_unconstrained_best.pth", 150.0, True, "150"),
-        ("Fuel-Blind DQN", "models/dqn_unconstrained_best.pth", 250.0, True, "250"),
-        ("Fuel-Blind DQN", "models/dqn_unconstrained_best.pth", np.inf, True, "inf"),
-        ("Fuel-Aware DQN", "models/dqn_fuel_100_best.pth", 100.0, False, "100"),
-        ("Fuel-Aware DQN", "models/dqn_fuel_150_best.pth", 150.0, False, "150"),
-        ("Fuel-Aware DQN", "models/dqn_fuel_250_best.pth", 250.0, False, "250"),
-    ]
+    # 2. Fuel-Blind baseline
+    for cap in (100, 150, 250, None):
+        res = evaluate_policy(blind_agent, cap, fuel_aware=False)
+        cap_label = "inf" if cap is None else cap
+        rows.append(["Fuel-Blind DQN", cap_label, "hard", 1.0, res["mean_reward"], res["std_reward"], res["safe_pct"], res["fuel_pct"], res["oof_pct"]])
 
-    for agent_name, path, cap, blind, cap_label in test_suite:
-        kind = "random" if agent_name == "Random Policy" else "dqn"
-        metrics = evaluate_policy(kind, path, max_fuel=cap, fuel_blind=blind, num_episodes=100)
+    # 3. Fuel-Aware (Hard Cutoff - Standard)
+    for cap in (100, 150, 250):
+        res = evaluate_policy(aware_agents[cap], cap, fuel_aware=True, cutoff_mode="hard", fuel_penalty_scale=1.0)
+        rows.append(["Fuel-Aware DQN", cap, "hard", 1.0, res["mean_reward"], res["std_reward"], res["safe_pct"], res["fuel_pct"], res["oof_pct"]])
 
-        if agent_name == "Fuel-Blind DQN" and cap_label == "150":
-            trajectories["blind_150"] = metrics["sample_trajectory"]
-        elif agent_name == "Fuel-Aware DQN" and cap_label == "150":
-            trajectories["aware_150"] = metrics["sample_trajectory"]
+    # 4. Flexible Feature Extensions (Reserve Cutoff & Relaxed Fuel Penalty)
+    for cap in (100, 150, 250):
+        res_res = evaluate_policy(aware_agents[cap], cap, fuel_aware=True, cutoff_mode="reserve", fuel_penalty_scale=1.0)
+        rows.append(["Fuel-Aware (Reserve)", cap, "reserve", 1.0, res_res["mean_reward"], res_res["std_reward"], res_res["safe_pct"], res_res["fuel_pct"], res_res["oof_pct"]])
 
-        rows.append({
-            "Agent": agent_name,
-            "Fuel Cap": cap_label,
-            "Mean Reward": round(metrics["mean_reward"], 2),
-            "Std Reward": round(metrics["std_reward"], 2),
-            "Safe Landing (%)": round(metrics["safe_landing_rate"], 1),
-            "Remaining Fuel (%)": round(metrics["mean_remaining_fuel_pct"], 1),
-            "Out-of-Fuel Crash (%)": round(metrics["oof_crash_rate"], 1),
-        })
+        res_rel = evaluate_policy(aware_agents[cap], cap, fuel_aware=True, cutoff_mode="reserve", fuel_penalty_scale=0.0)
+        rows.append(["Fuel-Aware (Reserve+Relaxed)", cap, "reserve", 0.0, res_rel["mean_reward"], res_rel["std_reward"], res_rel["safe_pct"], res_rel["fuel_pct"], res_rel["oof_pct"]])
 
-    summary_df = pd.DataFrame(rows)
-    summary_df.to_csv("results/evaluation_summary.csv", index=False)
+    csv_path = "results/evaluation_summary.csv"
+    with open(csv_path, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "Agent",
+            "Fuel Cap",
+            "Cutoff Mode",
+            "Penalty Scale",
+            "Mean Reward",
+            "Std Reward",
+            "Safe Landing (%)",
+            "Remaining Fuel (%)",
+            "Out-of-Fuel Crash (%)",
+        ])
+        writer.writerows(rows)
+
     print("\n=== 100-EPISODE EVALUATION SUMMARY ===")
-    print(summary_df.to_string(index=False))
+    for r in rows:
+        print(f"{r[0]:28s} | Cap={str(r[1]):4s} | Mode={r[2]:7s} | Safe={r[6]:5.1f}% | FuelLeft={r[7]:5.1f}% | OOF={r[8]:5.1f}%")
 
-    generate_plots(summary_df, trajectories)
-    print("\nSaved tables and plots to results/")
+    # Generate Figure 4: Flexibility Ablation Chart
+    caps = [100, 150, 250]
+    hard_safe = [r[6] for r in rows if r[0] == "Fuel-Aware DQN"]
+    res_safe = [r[6] for r in rows if r[0] == "Fuel-Aware (Reserve)"]
+    rel_safe = [r[6] for r in rows if r[0] == "Fuel-Aware (Reserve+Relaxed)"]
+
+    x = np.arange(len(caps))
+    width = 0.25
+    fig, ax = plt.subplots(figsize=(8.5, 4.8), dpi=200)
+    ax.bar(x - width, hard_safe, width, label="Hard Cutoff (Standard)", color="#2b7bba")
+    ax.bar(x, res_safe, width, label="Reserve Throttle Mode (15% Threshold)", color="#2ca02c")
+    ax.bar(x + width, rel_safe, width, label="Reserve + Relaxed Penalty (scale=0.0)", color="#ff7f0e")
+
+    ax.set_ylabel("Safe Landing Success Rate (%)")
+    ax.set_title("Impact of Flexible Cutoff & Reward Relaxation (100 Test Episodes)")
+    ax.set_xticks(x)
+    ax.set_xticklabels([f"F_max = {c}" for c in caps])
+    ax.set_ylim(0, 100)
+    ax.grid(axis="y", linestyle="--", alpha=0.4)
+    ax.legend()
+    plt.tight_layout()
+    plt.savefig("results/flexibility_comparison.png")
+    plt.close()
+    print("\n[SAVED] results/evaluation_summary.csv & results/flexibility_comparison.png")
 
 
 if __name__ == "__main__":
