@@ -1,76 +1,114 @@
 import gymnasium as gym
-from gymnasium import spaces
 import numpy as np
 
 
 class FuelConstrainedLunarLander(gym.Wrapper):
     """
-    Custom Gymnasium wrapper for LunarLander-v3 enforcing a hard finite propellant budget.
-    
-    Modifications:
-    1. Tracks remaining fuel F_t in [0, max_fuel].
-    2. Deducts 1.0 unit for main engine (action 2) and 0.3 units for side thrusters (actions 1, 3).
-    3. Overrides thruster actions to 0 (do nothing) once F_t <= 0.
-    4. Appends normalized remaining fuel (F_t / max_fuel) to the 8D observation -> 9D state vector.
+    Flexible fuel-constrained wrapper for LunarLander-v3.
+
+    Supports:
+      - Finite propellant tank capacity (`max_fuel`, or None/np.inf for unconstrained)
+      - Custom main and side thruster burn rates (`main_burn`, `side_burn`)
+      - Two depletion regimes (`cutoff_mode`):
+          * 'hard'    : Thrusters cut off completely when remaining fuel hits 0.
+          * 'reserve' : Below `reserve_threshold` (e.g., 15% fuel), enters low-burn
+                        emergency reserve mode (50% burn rate) so the lander retains
+                        control authority until total exhaustion.
+      - Adjustable fuel-cost reward shaping (`fuel_penalty_scale`) to relax or
+        tighten the effective negative reward of firing thrusters.
+      - Optional 9D state augmentation appending normalized fuel f_t = F_t / F_max.
     """
 
-    MAIN_ENGINE_COST = 1.0
-    SIDE_ENGINE_COST = 0.3
-
-    def __init__(self, env: gym.Env, max_fuel: float = 150.0, fuel_blind: bool = False):
-        """
-        Args:
-            env: Base Gymnasium LunarLander-v3 environment.
-            max_fuel: Maximum propellant capacity. Use np.inf for unconstrained baseline.
-            fuel_blind: If True, returns standard 8D observation (for evaluating infinite-fuel
-                        agents inside a fuel-constrained environment).
-        """
+    def __init__(
+        self,
+        env,
+        max_fuel=150.0,
+        fuel_aware=True,
+        main_burn=1.0,
+        side_burn=0.3,
+        cutoff_mode="hard",
+        reserve_threshold=0.15,
+        fuel_penalty_scale=1.0,
+    ):
         super().__init__(env)
-        self.max_fuel = float(max_fuel)
-        self.fuel_blind = fuel_blind
-        self.current_fuel = self.max_fuel
+        if cutoff_mode not in ("hard", "reserve"):
+            raise ValueError(f"cutoff_mode must be 'hard' or 'reserve', got {cutoff_mode}")
 
-        # Expand observation space from 8D to 9D unless running in fuel-blind ablation mode
-        if not self.fuel_blind:
-            low = np.append(self.env.observation_space.low, 0.0).astype(np.float32)
-            high = np.append(self.env.observation_space.high, 1.0).astype(np.float32)
-            self.observation_space = spaces.Box(low=low, high=high, dtype=np.float32)
+        self.max_fuel = None if (max_fuel is None or np.isinf(max_fuel)) else float(max_fuel)
+        self.fuel_aware = bool(fuel_aware)
+        self.main_burn = float(main_burn)
+        self.side_burn = float(side_burn)
+        self.cutoff_mode = cutoff_mode
+        self.reserve_threshold = float(reserve_threshold)
+        self.fuel_penalty_scale = float(fuel_penalty_scale)
 
-    def _get_obs(self, base_obs: np.ndarray) -> np.ndarray:
-        if self.fuel_blind:
-            return base_obs.astype(np.float32)
+        self.remaining_fuel = self.max_fuel if self.max_fuel is not None else np.inf
+        self.out_of_fuel_steps = 0
+        self.reserve_steps = 0
 
-        if np.isinf(self.max_fuel):
-            norm_fuel = 1.0
-        else:
-            norm_fuel = np.clip(self.current_fuel / self.max_fuel, 0.0, 1.0)
+        low = self.env.observation_space.low
+        high = self.env.observation_space.high
+        if self.fuel_aware:
+            low = np.append(low, 0.0).astype(np.float32)
+            high = np.append(high, 1.0).astype(np.float32)
+        self.observation_space = gym.spaces.Box(low=low, high=high, dtype=np.float32)
 
-        return np.append(base_obs, norm_fuel).astype(np.float32)
+    def _fuel_ratio(self):
+        if self.max_fuel is None or self.max_fuel <= 0:
+            return 1.0
+        return float(np.clip(self.remaining_fuel / self.max_fuel, 0.0, 1.0))
+
+    def _augment_obs(self, obs):
+        obs = np.asarray(obs, dtype=np.float32)
+        if self.fuel_aware:
+            return np.append(obs, np.float32(self._fuel_ratio()))
+        return obs
 
     def reset(self, **kwargs):
-        base_obs, info = self.env.reset(**kwargs)
-        self.current_fuel = self.max_fuel
-        info["remaining_fuel"] = self.current_fuel
-        info["fuel_depleted"] = False
-        return self._get_obs(base_obs), info
+        obs, info = self.env.reset(**kwargs)
+        self.remaining_fuel = self.max_fuel if self.max_fuel is not None else np.inf
+        self.out_of_fuel_steps = 0
+        self.reserve_steps = 0
+        info["remaining_fuel"] = self.remaining_fuel
+        info["fuel_ratio"] = self._fuel_ratio()
+        info["cutoff_mode"] = self.cutoff_mode
+        return self._augment_obs(obs), info
 
-    def step(self, action: int):
-        # Enforce hard resource termination: if out of fuel, override thrusters to 'do nothing' (0)
-        if self.current_fuel <= 0.0:
-            effective_action = 0
-        else:
-            effective_action = action
-            if effective_action == 2:  # Main engine
-                self.current_fuel = max(0.0, self.current_fuel - self.MAIN_ENGINE_COST)
-            elif effective_action in (1, 3):  # Left or right orientation engine
-                self.current_fuel = max(0.0, self.current_fuel - self.SIDE_ENGINE_COST)
+    def step(self, action):
+        action = int(action)
+        executed_action = action
+        in_reserve = False
 
-        base_obs, reward, terminated, truncated, info = self.env.step(effective_action)
+        if self.max_fuel is not None:
+            ratio = self._fuel_ratio()
+            if self.remaining_fuel <= 1e-6:
+                executed_action = 0
+                if action != 0:
+                    self.out_of_fuel_steps += 1
+            else:
+                burn = 0.0
+                if action == 2:
+                    burn = self.main_burn
+                elif action in (1, 3):
+                    burn = self.side_burn
 
-        # Track telemetry for evaluation metrics
-        info["remaining_fuel"] = self.current_fuel
-        info["fuel_pct"] = 100.0 if np.isinf(self.max_fuel) else (self.current_fuel / self.max_fuel) * 100.0
-        info["fuel_depleted"] = (self.current_fuel <= 0.0)
-        info["effective_action"] = effective_action
+                if self.cutoff_mode == "reserve" and ratio <= self.reserve_threshold and burn > 0.0:
+                    in_reserve = True
+                    burn *= 0.5
+                    self.reserve_steps += 1
 
-        return self._get_obs(base_obs), reward, terminated, truncated, info
+                self.remaining_fuel = max(0.0, self.remaining_fuel - burn)
+
+        obs, reward, terminated, truncated, info = self.env.step(executed_action)
+
+        # Relax or tighten thruster fuel penalty if fuel_penalty_scale != 1.0
+        if self.fuel_penalty_scale != 1.0 and executed_action != 0:
+            base_penalty = 0.30 if executed_action == 2 else 0.03
+            reward += base_penalty * (1.0 - self.fuel_penalty_scale)
+
+        info["remaining_fuel"] = self.remaining_fuel
+        info["fuel_ratio"] = self._fuel_ratio()
+        info["out_of_fuel"] = bool(self.max_fuel is not None and self.remaining_fuel <= 1e-6)
+        info["in_reserve"] = in_reserve
+        info["executed_action"] = executed_action
+        return self._augment_obs(obs), reward, terminated, truncated, info
