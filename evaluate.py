@@ -26,6 +26,9 @@ def evaluate_policy(
         fuel_penalty_scale=fuel_penalty_scale,
     )
 
+    if agent is not None and hasattr(agent, "epsilon"):
+        agent.epsilon = 0.0
+
     rewards = []
     safe_landings = 0
     remaining_fuels = []
@@ -38,7 +41,7 @@ def evaluate_policy(
             if agent is None:
                 action = env.action_space.sample()
             else:
-                action = agent.select_action(state, epsilon=0.0)
+                action = agent.select_action(state)
             state, reward, terminated, truncated, info = env.step(action)
             ep_reward += reward
             if terminated or truncated:
@@ -70,12 +73,16 @@ def main():
         else "models/dqn_blind_best.pth"
     )
     blind_agent.load(blind_path)
+    if hasattr(blind_agent, "epsilon"):
+        blind_agent.epsilon = 0.0
 
     aware_agents = {}
     for cap in (100, 150, 250):
         ag = DQNAgent(state_dim=9, action_dim=4)
         p = f"models/dqn_fuel_{cap}_best.pth"
         ag.load(p if os.path.exists(p) else "models/dqn_fuel_150_best.pth")
+        if hasattr(ag, "epsilon"):
+            ag.epsilon = 0.0
         aware_agents[cap] = ag
 
     rows = []
