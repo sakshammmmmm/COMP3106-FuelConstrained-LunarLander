@@ -1,6 +1,5 @@
 import argparse
 import os
-import time
 import gymnasium as gym
 import numpy as np
 import torch
@@ -73,6 +72,8 @@ def load_agent(mode, fuel):
     for path in candidates:
         if os.path.exists(path):
             agent.load(path)
+            if hasattr(agent, "epsilon"):
+                agent.epsilon = 0.0
             print(f"[INFO] Loaded checkpoint: {path}")
             return agent
 
@@ -114,7 +115,9 @@ def main():
             if args.mode == "random":
                 action = env.action_space.sample()
             else:
-                action = agent.select_action(state, epsilon=0.0)
+                if hasattr(agent, "epsilon"):
+                    agent.epsilon = 0.0
+                action = agent.select_action(state)
 
             state, reward, terminated, truncated, info = env.step(action)
             total_reward += reward
