@@ -1,0 +1,17 @@
+Agent,Fuel Cap,Cutoff Mode,Penalty Scale,Mean Reward,Std Reward,Safe Landing (%),Remaining Fuel (%),Out-of-Fuel Crash (%)
+Random Policy,100,hard,1.0,-156.56,95.49,0.0,63.9,0.0
+Random Policy,150,hard,1.0,-182.76,101.24,0.0,76.3,0.0
+Random Policy,250,hard,1.0,-192.76,115.84,0.0,85.4,0.0
+Fuel-Blind DQN,100,hard,1.0,187.1,115.19,64.0,5.1,31.0
+Fuel-Blind DQN,150,hard,1.0,245.55,74.75,87.0,26.4,0.0
+Fuel-Blind DQN,250,hard,1.0,242.39,76.66,84.0,52.2,0.0
+Fuel-Blind DQN,inf,hard,1.0,240.51,77.8,82.0,100.0,0.0
+Fuel-Aware DQN,100,hard,1.0,79.04,115.29,28.0,17.1,10.0
+Fuel-Aware DQN,150,hard,1.0,94.73,114.64,29.0,47.7,0.0
+Fuel-Aware DQN,250,hard,1.0,6.96,231.62,36.0,16.5,53.0
+Fuel-Aware (Reserve),100,reserve,1.0,81.9,115.97,29.0,18.1,8.0
+Fuel-Aware (Reserve+Relaxed),100,reserve,0.0,104.94,116.48,30.0,18.1,8.0
+Fuel-Aware (Reserve),150,reserve,1.0,94.71,114.62,29.0,47.7,0.0
+Fuel-Aware (Reserve+Relaxed),150,reserve,0.0,116.31,115.61,29.0,47.7,0.0
+Fuel-Aware (Reserve),250,reserve,1.0,-85.02,316.7,36.0,16.7,51.0
+Fuel-Aware (Reserve+Relaxed),250,reserve,0.0,-25.57,300.76,38.0,16.7,50.0
